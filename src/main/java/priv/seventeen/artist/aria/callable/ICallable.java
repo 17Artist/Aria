@@ -22,4 +22,9 @@ import priv.seventeen.artist.aria.value.IValue;
 @FunctionalInterface
 public interface ICallable {
     IValue<?> invoke(InvocationData data) throws AriaException;
+
+    /** JIT products carry their calling convention even when returned to a host before installation. */
+    interface Compiled extends ICallable {
+        interface ContextFree extends Compiled {}
+    }
 }

@@ -16,6 +16,7 @@
 
 package priv.seventeen.artist.aria.jit;
 
+import priv.seventeen.artist.aria.callable.ICallable;
 import priv.seventeen.artist.aria.callable.InvocationData;
 import priv.seventeen.artist.aria.compiler.ir.IRProgram;
 import priv.seventeen.artist.aria.context.Context;
@@ -39,11 +40,27 @@ public final class JitGroup {
     final String[] names;
     /** 编译时上下文，仅在调用方未携带 Context 时作回落基底（正常路径用调用方 Context）。 */
     private final Context defCtx;
+    private ICallable[] installed;
 
     public JitGroup(IRProgram[] members, String[] names, Context defCtx) {
         this.members = members;
         this.names = names;
         this.defCtx = defCtx;
+    }
+
+    synchronized void install(ICallable[] entries) {
+        installed = entries;
+        for (int i = 0; i < members.length; i++) {
+            members[i].setJitScheduled(true);
+            members[i].setCompiledCode(entries[i]);
+        }
+    }
+
+    private synchronized void invalidate() {
+        for (int i = 0; i < members.length; i++) {
+            if (installed != null) members[i].clearCompiledCode(installed[i]);
+            else members[i].setCompiledCode(null);
+        }
     }
 
     /**
@@ -56,9 +73,7 @@ public final class JitGroup {
             return null; // 仍有效，调用方继续走编译代码
         }
         // 整组去优化：清空所有成员 compiledCode，后续调用回落解释器/重新编译。
-        for (IRProgram m : g.members) {
-            m.setCompiledCode(null);
-        }
+        g.invalidate();
         // 用解释器重新执行本次调用，保证拿到当前 var 绑定下的正确结果。
         Context base = (ctx != null) ? ctx : g.defCtx;
         if (base == null) return NoneValue.NONE;

@@ -30,9 +30,9 @@ public class IRProgram {
     private SourceLocation[] sourceMap;
     private IRProgram[] subPrograms;
 
-    private volatile int executionCount;
+    private int executionCount;
     private volatile ICallable compiledCode;  // JIT 编译后的原生代码
-    private volatile boolean jitScheduled;    // 是否已提交异步 JIT 编译
+    private volatile boolean jitScheduled;    // 已有调用负责本程序的 JIT 编译
     // JIT 编译产物是否完全不依赖 Context（如 fastDoubleRecursion / fastDoubleVars 数值路径）
     // 为 true 时调用方可直接以 compiled 作为 FunctionValue 的 callable，省一层 lambda + InvocationData 包装
     private volatile boolean jitContextFree;
@@ -72,14 +72,31 @@ public class IRProgram {
     public IRProgram[] getSubPrograms() { return subPrograms; }
     public void setSubPrograms(IRProgram[] subPrograms) { this.subPrograms = subPrograms; }
 
-    public int incrementExecCount() { return ++executionCount; }
+    public synchronized int incrementExecCount() { return ++executionCount; }
     public boolean isCompiled() { return compiledCode != null; }
     public ICallable getCompiledCode() { return compiledCode; }
-    public void setCompiledCode(ICallable code) { this.compiledCode = code; }
+    public synchronized void setCompiledCode(ICallable code) {
+        if (code instanceof ICallable.Compiled) jitContextFree = code instanceof ICallable.Compiled.ContextFree;
+        this.compiledCode = code;
+    }
+    public synchronized void clearCompiledCode(ICallable expected) {
+        if (compiledCode == expected) compiledCode = null;
+    }
     public boolean isJitScheduled() { return jitScheduled; }
     public void setJitScheduled(boolean scheduled) { this.jitScheduled = scheduled; }
+    /** Let a member of a rejected group make its own compilation attempt. */
+    public synchronized void releaseJitReservation() {
+        executionCount = 0;
+        jitScheduled = false;
+    }
     public boolean isJitContextFree() { return jitContextFree; }
+    public boolean isJitContextFree(ICallable code) {
+        return code instanceof ICallable.Compiled ? code instanceof ICallable.Compiled.ContextFree : jitContextFree;
+    }
     public void setJitContextFree(boolean v) { this.jitContextFree = v; }
+    public synchronized void noteUninstalledJitCode(ICallable.Compiled code) {
+        if (compiledCode == null) jitContextFree = code instanceof ICallable.Compiled.ContextFree;
+    }
 
     public byte getSelfRecursiveFlag() { return selfRecursiveFlag; }
     public void setSelfRecursiveFlag(byte flag) { this.selfRecursiveFlag = flag; }

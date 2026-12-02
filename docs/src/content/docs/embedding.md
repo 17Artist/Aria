@@ -90,6 +90,8 @@ dependencies {
 
 要求 Java 17+。Aria 依赖 ASM 9.6 进行字节码生成（JIT 编译）。
 
+排查脚本运行时崩溃时，可以在宿主的 JVM 启动参数中加入 `-Daria.jit.disabled=true`，重启后用相同脚本复测。此模式关闭 Aria 的动态字节码生成。移除参数并重启即可恢复默认的 JIT 模式。
+
 ---
 
 ## 快速开始

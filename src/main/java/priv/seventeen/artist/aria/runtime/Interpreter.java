@@ -173,9 +173,11 @@ public class Interpreter {
 
     private Result executeInternal(IRProgram program, Context context, boolean allowCompiled) throws AriaException {
         boolean sandboxActive = sandboxConfig.get() != null;
-        if (allowCompiled && !sandboxActive && program.isCompiled()) {
+        boolean useJit = allowCompiled && !sandboxActive;
+        ICallable compiled = useJit ? program.getCompiledCode() : null;
+        if (compiled != null) {
             try {
-                IValue<?> result = program.getCompiledCode().invoke(
+                IValue<?> result = compiled.invoke(
                         new InvocationData(context, context.getSelf(), context.getArgsRef()));
                 return Result.returnResult(result != null ? result : NoneValue.NONE);
             } catch (AriaException e) {
@@ -183,18 +185,12 @@ public class Interpreter {
             } catch (Exception e) {
                 // Shimmer 对齐(jit-10)：deopt 不重放——编译码可能已执行过宿主副作用(发包/音效等)，
                 // 从头解释重跑会让副作用发生两次。标记下次走解释器，本次包装上抛。
-                // A4(jit-21 缓解确认)：deopt 后不会重复编译——下方 tryJITCompile 仅在
-                // execCount == JIT_THRESHOLD 精确相等时触发，deopt 时 execCount 已越过阈值，
-                // 该程序此后永久走解释器(函数体路径由 isJitScheduled 标志同样保证只编一次)。
-                program.setCompiledCode(null);
+                program.clearCompiledCode(compiled);
                 throw new AriaRuntimeException(
                         e.getMessage() != null ? e.getMessage() : "JIT execution error", e);
             }
         }
-        int execCount = program.incrementExecCount();
-        if (!sandboxActive && execCount == JITCompiler.getThreshold()) {
-            tryJITCompile(program, context);
-        }
+        if (useJit) jitCompiler.getOrCompile(program, context);
 
         final IRInstruction[] code = program.getInstructions();
         final IValue<?>[] constants = program.getConstants();
@@ -1209,11 +1205,11 @@ public class Interpreter {
                         final IRProgram subProg = subPrograms[inst.a];
                         // 捕获定义时的 context，并快照当前 scope（闭包捕获）
                         final Context capturedCtx = context.snapshotForClosure();
-                        if (subProg.isCompiled()) {
-                            final ICallable compiled = subProg.getCompiledCode();
-                            if (subProg.isJitContextFree()) {
+                        final ICallable definedCode = subProg.getCompiledCode();
+                        if (definedCode != null && !sandboxActive) {
+                            if (subProg.isJitContextFree(definedCode)) {
                                 // 纯数值 JIT 路径：直接复用 compiled，省一层 lambda + InvocationData
-                                registers[inst.dst] = new FunctionValue(compiled);
+                                registers[inst.dst] = new FunctionValue(definedCode);
                             } else {
                                 // 非纯数值 JIT 路径：必须 createCallContext 给一个干净的 ScopeStack，
                                 // 否则 PUSH_SCOPE / STORE_SCOPE 会污染调用方的 scope（递归时 LOAD_SCOPE n
@@ -1222,7 +1218,7 @@ public class Interpreter {
                                     Context callCtx = capturedCtx.createCallContext(
                                             data.getTarget() instanceof IValue<?> t ? t : NoneValue.NONE,
                                             data.getArgs());
-                                    return compiled.invoke(new InvocationData(callCtx, null, data));
+                                    return definedCode.invoke(new InvocationData(callCtx, null, data));
                                 });
                             }
                         } else {
@@ -1240,26 +1236,13 @@ public class Interpreter {
 
                                 // 在 lambda 创建时确定上下文模式，避免每次调用都检查
                                 final boolean lightContext = capturedCtx.getScopeStack().depth() <= 0;
-                                final boolean noSandbox = sandboxConfig.get() == null;
 
                                 ICallable callable = (InvocationData data) -> {
-                                    // 首次调用时尝试 JIT 编译
-                                    if (!subProg.isCompiled() && !subProg.isJitScheduled()) {
-                                        int cnt = subProg.incrementExecCount();
-                                        if (cnt >= JITCompiler.getThreshold()) {
-                                            subProg.setJitScheduled(true);
-                                            try {
-                                                if (jitCompiler.canCompile(subProg)) {
-                                                    ICallable c = jitCompiler.compile(subProg, capturedCtx);
-                                                    if (c != null) subProg.setCompiledCode(c);
-                                                }
-                                            } catch (Throwable ignored) {}
-                                        }
-                                    }
-                                    // JIT 编译完成后切换到编译代码（沙箱模式下跳过 JIT）
-                                    if (subProg.isCompiled() && noSandbox) {
-                                        if (subProg.isJitContextFree()) {
-                                            return subProg.getCompiledCode().invoke(data);
+                                    ICallable body = sandboxConfig.get() == null
+                                            ? jitCompiler.getOrCompile(subProg, capturedCtx) : null;
+                                    if (body != null) {
+                                        if (subProg.isJitContextFree(body)) {
+                                            return body.invoke(data);
                                         }
                                         // 非纯数值路径：必须 createCallContext 给干净 ScopeStack，
                                         // 否则递归时 PUSH_SCOPE / STORE_SCOPE 污染调用方 scope
@@ -1270,7 +1253,7 @@ public class Interpreter {
                                                 : capturedCtx.createCallContext(
                                                 data.getTarget() instanceof IValue<?> t2 ? t2 : NoneValue.NONE,
                                                 data.getArgs());
-                                        return subProg.getCompiledCode().invoke(
+                                        return body.invoke(
                                                 new InvocationData(jitCallCtx, null, data));
                                     }
                                     Context callCtx = lightContext
@@ -2292,9 +2275,9 @@ public class Interpreter {
                     case NEW_FUNCTION -> {
                         final IRProgram subProg = subPrograms[inst.a];
                         final Context capturedCtx = context.snapshotForClosure();
-                        if (subProg.isCompiled()) {
-                            final ICallable compiled = subProg.getCompiledCode();
-                            if (subProg.isJitContextFree()) {
+                        final ICallable compiled = subProg.getCompiledCode();
+                        if (compiled != null) {
+                            if (subProg.isJitContextFree(compiled)) {
                                 registers[inst.dst] = new FunctionValue(compiled);
                             } else {
                                 registers[inst.dst] = new FunctionValue(data -> {
@@ -2316,29 +2299,22 @@ public class Interpreter {
                                 final Interpreter self = this;
                                 final boolean lightCtx = capturedCtx.getScopeStack().depth() <= 0;
                                 registers[inst.dst] = new FunctionValue(data -> {
-                                    int cnt = subProg.incrementExecCount();
-                                    if (cnt == JITCompiler.getThreshold()) {
-                                        try {
-                                            Context jitCtx = data.getContext() != null ? data.getContext() : capturedCtx;
-                                            if (jitCompiler.canCompile(subProg)) {
-                                                ICallable c = jitCompiler.compile(subProg, jitCtx);
-                                                if (c != null) subProg.setCompiledCode(c);
-                                            }
-                                        } catch (Throwable ignored) {}
-                                    }
-                                    if (subProg.isCompiled()) {
+                                    Context jitCtx = data.getContext() != null ? data.getContext() : capturedCtx;
+                                    ICallable body = sandboxConfig.get() == null
+                                            ? jitCompiler.getOrCompile(subProg, jitCtx) : null;
+                                    if (body != null) {
                                         // 与主循环 NEW_FUNCTION 一致：非纯数值 JIT 路径必须基于 capturedCtx
                                         // (闭包快照)构造调用上下文——直接 invoke(data) 会用调用方 context，
                                         // 闭包捕获的 scope 变量在生成码 rtLoadScope 中解析不到(得 none→CCE)。
-                                        if (subProg.isJitContextFree()) {
-                                            return subProg.getCompiledCode().invoke(data);
+                                        if (subProg.isJitContextFree(body)) {
+                                            return body.invoke(data);
                                         }
                                         Context jitCC = lightCtx
                                                 ? capturedCtx.createLightCallContext(
                                                 data.getTarget() instanceof IValue<?> t ? t : NoneValue.NONE, data.getArgs())
                                                 : capturedCtx.createCallContext(
                                                 data.getTarget() instanceof IValue<?> t ? t : NoneValue.NONE, data.getArgs());
-                                        return subProg.getCompiledCode().invoke(new InvocationData(jitCC, null, data));
+                                        return body.invoke(new InvocationData(jitCC, null, data));
                                     }
                                     Context cc = lightCtx
                                             ? capturedCtx.createLightCallContext(
@@ -2591,15 +2567,6 @@ public class Interpreter {
             }
         }
         return NoneValue.ITER_END;
-    }
-
-    private void tryJITCompile(IRProgram program, Context context) {
-        try {
-            if (jitCompiler.canCompile(program)) {
-                ICallable compiled = jitCompiler.compile(program, context);
-                if (compiled != null) program.setCompiledCode(compiled);
-            }
-        } catch (Throwable ignored) {}
     }
 
     /** A4：JIT rtCallByName/rtCallByNameCachedSlow 与解释器共用(scope→var→val→global 完整链)。 */

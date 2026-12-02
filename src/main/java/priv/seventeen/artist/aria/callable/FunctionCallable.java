@@ -59,19 +59,20 @@ public class FunctionCallable implements ICallable {
         if (fastPath != null) {
             return fastPath.invoke(data);
         }
-        if (body.isCompiled()) {
+        ICallable compiled = body.getCompiledCode();
+        if (compiled != null && Interpreter.currentSandbox() == null) {
             // jit-19(helper): compiled body must run with a call context built from capturedContext
             // (closure capture) -- invoking with raw data uses the CALLER context, so rtLoadScope
             // cannot resolve captured scope vars (none -> CHECKCAST NumberValue CCE in generated code).
             // Mirrors the two NEW_FUNCTION compiled branches in Interpreter.
-            if (body.isJitContextFree()) {
-                return body.getCompiledCode().invoke(data);
+            if (body.isJitContextFree(compiled)) {
+                return compiled.invoke(data);
             }
             Context compiledCtx = capturedContext.createCallContext(
                 data.getTarget() instanceof IValue<?> iv ? iv : NoneValue.NONE,
                 data.getArgs()
             );
-            return body.getCompiledCode().invoke(new InvocationData(compiledCtx, null, data));
+            return compiled.invoke(new InvocationData(compiledCtx, null, data));
         }
 
         Context callContext = capturedContext.createCallContext(

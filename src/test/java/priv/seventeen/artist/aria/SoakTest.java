@@ -56,7 +56,7 @@ public class SoakTest {
         final long deadline = start + minutes * 60_000L;
         final int threads = 8;
         final AtomicLong ops = new AtomicLong(), errors = new AtomicLong();
-        final AtomicReference<Throwable> lastErr = new AtomicReference<>();
+        final AtomicReference<Throwable> firstErr = new AtomicReference<>();
         final java.util.concurrent.atomic.AtomicLongArray errByCase = new java.util.concurrent.atomic.AtomicLongArray(6);
         final java.util.concurrent.ConcurrentHashMap<Integer, String> firstMsg = new java.util.concurrent.ConcurrentHashMap<>();
         final SandboxConfig restricted = SandboxConfig.builder().allowedNamespaces("math").maxInstructions(200000).build();
@@ -67,24 +67,25 @@ public class SoakTest {
         for (int t = 0; t < threads; t++) {
             pool.submit(() -> {
                 long it = 0;
-                while (System.currentTimeMillis() < deadline) {
+                while (System.currentTimeMillis() < deadline && firstErr.get() == null) {
                     int kind = (int) (it % 6);
                     try {
                         switch (kind) {
-                            case 0 -> req(Aria.eval("var.p=async { return 6*7 }\nreturn await p", Aria.createContext()).numberValue() == 42.0, "async!=42");
+                            case 0 -> req(Aria.eval("var.p=async { return 6*7 }\nreturn await var.p", Aria.createContext()).numberValue() == 42.0, "async!=42");
                             case 1 -> req(Aria.eval("var.f=-> { if(args[0]<=1){return args[0]}\nreturn f(args[0]-1)+f(args[0]-2) }\nreturn f(14)", Aria.createContext()).numberValue() == 377.0, "fib!=377");
                             case 2 -> req(Aria.eval("import mathlib as m\nreturn m.square(5)", Aria.createContext()).numberValue() == 25.0, "mod!=25");
-                            case 3 -> req(Aria.eval("var.l=[]\nvar.i=0\nwhile(i<40){l[]=i\ni=i+1}\nvar.mp={...{'a':1},'b':2}\nvar.g=-> { return args[0]+l.size() }\nreturn g(mp.size())", Aria.createContext()).numberValue() == 42.0, "alloc!=42");
+                            case 3 -> req(Aria.eval("var.l=[]\nvar.i=0\nwhile(var.i<40){var.l[]=var.i\nvar.i=var.i+1}\nvar.mp={...{'a':1},'b':2}\nvar.g=-> { return args[0]+var.l.size() }\nreturn g(var.mp.size())", Aria.createContext()).numberValue() == 42.0, "alloc!=42");
                             case 4 -> {
-                                try { Aria.eval("var.p=async { return fs.exists('x') }\nreturn await p", Aria.createContext(), restricted); req(false, "sandbox async fs not blocked"); }
-                                catch (RuntimeException ae) { throw ae; }
-                                catch (Exception expected) { /* ok：沙箱挡住 */ }
+                                String denial = Aria.eval("var.p=async { try { return fs.exists('x') } catch (e) { return e } }\nreturn await var.p",
+                                        Aria.createContext(), restricted).stringValue();
+                                req("Sandbox: namespace 'fs' is not allowed".equals(denial), "unexpected sandbox result: " + denial);
                             }
-                            case 5 -> req(Aria.eval("var.a=async{return 1}\nvar.b=async{return 2}\nreturn (await a)+(await b)", Aria.createContext()).numberValue() == 3.0, "multiAsync!=3");
+                            case 5 -> req(Aria.eval("var.a=async{return 1}\nvar.b=async{return 2}\nreturn (await var.a)+(await var.b)", Aria.createContext()).numberValue() == 3.0, "multiAsync!=3");
                         }
                         ops.incrementAndGet();
                     } catch (Throwable e) {
-                        errors.incrementAndGet(); lastErr.set(e);
+                        firstErr.compareAndSet(null, e);
+                        errors.incrementAndGet();
                         errByCase.incrementAndGet(kind);
                         firstMsg.putIfAbsent(kind, e.getClass().getSimpleName() + ": " + e.getMessage());
                     }
@@ -96,7 +97,7 @@ public class SoakTest {
 
         long warmupHeap = -1, startThreads = Thread.activeCount();
         while (System.currentTimeMillis() < deadline) {
-            Thread.sleep(30_000);
+            if (pool.awaitTermination(30, TimeUnit.SECONDS)) break;
             long elapsedMin = (System.currentTimeMillis() - start) / 60_000L;
             long h = heapMB();
             if (warmupHeap < 0 && elapsedMin >= 1) warmupHeap = h;
@@ -104,7 +105,8 @@ public class SoakTest {
                     elapsedMin, ops.get(), errors.get(), h, Thread.activeCount());
             if (errors.get() > 0) break;
         }
-        if (!pool.awaitTermination(60, TimeUnit.SECONDS)) throw new RuntimeException("worker 未在截止后结束");
+        if (firstErr.get() != null) pool.shutdownNow();
+        if (!pool.awaitTermination(60, TimeUnit.SECONDS)) throw new RuntimeException("worker 未在截止后结束", firstErr.get());
 
         long endHeap = heapMB(), endThreads = Thread.activeCount();
         long growth = warmupHeap > 0 ? endHeap - warmupHeap : 0;
@@ -115,9 +117,7 @@ public class SoakTest {
             if (errByCase.get(k) > 0)
                 System.out.printf("[soak]   case %s: errors=%d firstMsg=%s%n", caseName[k], errByCase.get(k), firstMsg.get(k));
         }
-        if (lastErr.get() != null) lastErr.get().printStackTrace();
-
-        if (errors.get() != 0) throw new RuntimeException("soak 期间有 " + errors.get() + " 个错误");
+        if (errors.get() != 0) throw new RuntimeException("soak 期间有 " + errors.get() + " 个错误", firstErr.get());
         if (ops.get() <= 1000) throw new RuntimeException("操作数过少=" + ops.get());
         if (growth >= 256) throw new RuntimeException("堆增长过大(疑似泄漏) +" + growth + "MB");
         if (endThreads >= startThreads + 64) throw new RuntimeException("线程无界增长 " + startThreads + "->" + endThreads);

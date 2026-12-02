@@ -56,6 +56,9 @@ public class JITCompiler {
     // 编译为 AriaCompiledRoutine 的脚本及其函数热路径因此尽快进入 JIT 流程。
     private static final int JIT_THRESHOLD = 1;
     private static final AtomicInteger CLASS_COUNTER = new AtomicInteger(0);
+    private static final boolean DISABLED = Boolean.getBoolean("aria.jit.disabled");
+    // Only claims are serialized. Class generation and host callbacks run outside the lock.
+    private static final Object SCHEDULE_LOCK = new Object();
 
     // ASM 类型描述符常量
     private static final String IVALUE = "priv/seventeen/artist/aria/value/IValue";
@@ -77,6 +80,8 @@ public class JITCompiler {
     private static final String CALLABLE_MGR = "priv/seventeen/artist/aria/callable/CallableManager";
     private static final String ICALLABLE = "priv/seventeen/artist/aria/callable/ICallable";
     private static final String ICALLABLE_DESC = "L" + ICALLABLE + ";";
+    private static final String COMPILED = ICALLABLE + "$Compiled";
+    private static final String CONTEXT_FREE = COMPILED + "$ContextFree";
     private static final String INVOC_DATA = "priv/seventeen/artist/aria/callable/InvocationData";
     private static final String FUNCTION_VALUE = "priv/seventeen/artist/aria/value/FunctionValue";
     private static final String FUNCTION_CALLABLE = "priv/seventeen/artist/aria/callable/FunctionCallable";
@@ -87,6 +92,7 @@ public class JITCompiler {
     public static int getThreshold() { return JIT_THRESHOLD; }
 
     public boolean canCompile(IRProgram program) {
+        if (DISABLED) return false;
         IRInstruction[] code = program.getInstructions();
         if (code == null || code.length == 0) return false;
 
@@ -177,15 +183,32 @@ public class JITCompiler {
         };
     }
 
-    public ICallable compile(IRProgram subProgram, Context context) {
+    /** Concurrent callers can keep interpreting while the first caller compiles the program. */
+    public ICallable getOrCompile(IRProgram program, Context context) {
+        if (DISABLED) return null;
+        ICallable cached = program.getCompiledCode();
+        if (cached != null || program.isJitScheduled()) return cached;
+        if (program.incrementExecCount() != JIT_THRESHOLD) return cached;
+        if (!canCompile(program)) {
+            program.setJitScheduled(true);
+            return null;
+        }
+        return compile(program, context, true);
+    }
+
+    public ICallable compile(IRProgram program, Context context) {
+        return DISABLED ? null : compile(program, context, false);
+    }
+
+    private ICallable compile(IRProgram program, Context context, boolean install) {
         try {
-            return doCompile(subProgram, context);
-        } catch (Exception e) {
+            return doCompile(program, context, install);
+        } catch (Exception | LinkageError e) {
             return null;
         }
     }
 
-    private ICallable doCompile(IRProgram program, Context jitContext) throws Exception {
+    private ICallable doCompile(IRProgram program, Context jitContext, boolean install) throws Exception {
         IRInstruction[] code = program.getInstructions();
         IValue<?>[] constants = program.getConstants();
         VariableKey[] keys = program.getVariableKeys();
@@ -203,18 +226,30 @@ public class JITCompiler {
         boolean fastDoubleRecursion = numericOnly && !selfRecursiveCallPCs.isEmpty()
                 && isFastPlanSafe(code, selfRecursiveCallPCs, false, false);
 
+        boolean entryReserved = false;
         if (numericOnly && jitContext != null) {
             List<IRProgram> numericGroup = detectNumericGroup(program, jitContext);
-            if (numericGroup.size() > 1) {
+            if (numericGroup.size() > 1 && reservePrograms(numericGroup)) {
+                entryReserved = install;
+                ICallable group = null;
                 try {
-                    // compileGroup 负责给组内每个成员 setCompiledCode + setJitContextFree，并返回 entry 产物。
-                    ICallable group = compileGroup(numericGroup, jitContext);
+                    group = compileGroup(numericGroup, jitContext);
                     if (group != null) return group;
-                } catch (Throwable ignored) {
+                } catch (Exception | LinkageError ignored) {
                     // 回落单函数路径
+                } finally {
+                    if (group == null) {
+                        for (int i = install ? 1 : 0; i < numericGroup.size(); i++) {
+                            numericGroup.get(i).releaseJitReservation();
+                        }
+                    }
                 }
             }
         }
+
+        // Simultaneous entries of a numeric group can discover one another. Only the
+        // owner emits code; a losing entry uses the published group or interprets this call.
+        if (install && !entryReserved && !reservePrograms(List.of(program))) return program.getCompiledCode();
 
         boolean hasVarOps = hasVarOperations(code);
         // fastVars 是根程序路径,基准=解释器主循环 → 还须显式数值 RETURN(见 isFastPlanSafe)
@@ -246,9 +281,9 @@ public class JITCompiler {
         String className = "priv/seventeen/artist/aria/jit/CompiledFunc_" + classId;
 
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
-        String icallable = "priv/seventeen/artist/aria/callable/ICallable";
+        boolean contextFree = fastDoubleRecursion || fastDoubleVars || fastLongVars;
         cw.visit(V17, ACC_PUBLIC | ACC_FINAL, className, null, "java/lang/Object",
-                new String[]{icallable});
+                new String[]{contextFree ? CONTEXT_FREE : COMPILED});
 
         // 静态字段：常量池和变量键
         cw.visitField(ACC_PUBLIC | ACC_STATIC, "CONSTANTS", "[Lpriv/seventeen/artist/aria/value/IValue;", null, null).visitEnd();
@@ -410,11 +445,10 @@ public class JITCompiler {
             clazz.getField("GUARD_KEYS").set(null, guardKeyIndices);
         }
         // 标记纯数值 JIT 路径不依赖 Context — NEW_FUNCTION 包装可省一层 lambda + InvocationData
-        if (fastDoubleRecursion || fastDoubleVars || fastLongVars) {
-            program.setJitContextFree(true);
-        }
-        // 8. 实例化为 ICallable
-        return (ICallable) clazz.getDeclaredConstructor().newInstance();
+        ICallable.Compiled compiled = (ICallable.Compiled) clazz.getDeclaredConstructor().newInstance();
+        if (install) program.setCompiledCode(compiled);
+        else program.noteUninstalledJitCode(compiled);
+        return compiled;
     }
 
 
@@ -535,6 +569,16 @@ public class JITCompiler {
     private static final String JITGROUP = "priv/seventeen/artist/aria/jit/JitGroup";
     private static final String JITGROUP_DESC = "L" + JITGROUP + ";";
 
+    private static boolean reservePrograms(List<IRProgram> programs) {
+        synchronized (SCHEDULE_LOCK) {
+            for (IRProgram member : programs) {
+                if (member.isJitScheduled() || member.isCompiled()) return false;
+            }
+            for (IRProgram member : programs) member.setJitScheduled(true);
+            return true;
+        }
+    }
+
     /**
      * 把一组纯数值互递归函数整组编译进一个类。
      */
@@ -585,7 +629,7 @@ public class JITCompiler {
 
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
         cw.visit(V17, ACC_PUBLIC | ACC_FINAL, className, null, "java/lang/Object",
-                new String[]{ICALLABLE});
+                new String[]{CONTEXT_FREE});
         cw.visitField(ACC_PUBLIC, "idx", "I", null, null).visitEnd();
         cw.visitField(ACC_PUBLIC | ACC_STATIC, "GROUP", JITGROUP_DESC, null, null).visitEnd();
 
@@ -631,17 +675,14 @@ public class JITCompiler {
         JitGroup info = new JitGroup(members, names, jitContext);
         clazz.getField("GROUP").set(null, info);
 
-        // 每个成员实例化一份（带各自 idx），整组一起挂上 compiledCode。
-        ICallable entry = null;
+        // Complete all reflective work before another caller can enter the group.
+        ICallable[] entries = new ICallable[n];
+        var constructor = clazz.getDeclaredConstructor(int.class);
         for (int i = 0; i < n; i++) {
-            ICallable instance = (ICallable) clazz.getDeclaredConstructor(int.class).newInstance(i);
-            IRProgram m = group.get(i);
-            m.setJitScheduled(true);     // 组级去重：兄弟成员自身阈值触发时不再重复编译
-            m.setJitContextFree(true);   // 入口 invoke 自带 Context 守卫，无需外层 createCallContext
-            m.setCompiledCode(instance);
-            if (i == 0) entry = instance;
+            entries[i] = (ICallable) constructor.newInstance(i);
         }
-        return entry;
+        info.install(entries);
+        return entries[0];
     }
 
     /** invoke 入口：JitGroup.enter 守卫（失败则返回其去优化结果）→ switch(idx) 拆箱调 callFast_i 装箱。 */
